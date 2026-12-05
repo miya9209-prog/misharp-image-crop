@@ -702,6 +702,14 @@ def fetch_detail_images_from_product_url(product_url: str, diag: Optional[Dict[s
             diag["reason"] = (
                 f"페이지는 열렸지만 이미지 주소를 찾지 못함 (HTML {len(html):,}자, 제목: '{_page_title(html)}')"
             )
+            # 진단용: 받은 페이지 앞부분 + 같은 서버의 이미지 접근 가능 여부
+            diag["html_head"] = re.sub(r"\s+", " ", html)[:3000]
+            try:
+                probe_url = absolutize(product_url, "/web/miyawa/misharp_intro.jpg")
+                pr = HTTP.get(probe_url, timeout=HTTP_TIMEOUT)
+                diag["image_probe"] = f"{probe_url} → HTTP {pr.status_code}, {pr.headers.get('Content-Type', '')}, {len(pr.content):,}바이트"
+            except Exception as e:
+                diag["image_probe"] = f"이미지 접근 테스트 실패: {type(e).__name__}: {e}"
         return []
 
     # 병렬 다운로드 (순서 유지) — 해외 서버에서 순차 다운로드 시 오래 걸리는 문제 완화
@@ -804,6 +812,10 @@ def build_items_from_product_urls_incremental(
             if not source_images:
                 failed_urls.append(u)
                 failed_reasons[u] = diag.get("reason", "상세이미지 없음")
+                if diag.get("image_probe"):
+                    failed_reasons[u] += f"\n  → 이미지 서버 테스트: {diag['image_probe']}"
+                if diag.get("html_head"):
+                    failed_reasons[u] += f"\n  → 받은 페이지 앞부분: {diag['html_head']}"
                 logger.warning("이미지 추출 실패 %s — %s", u, failed_reasons[u])
                 continue
 
@@ -862,7 +874,7 @@ def show_extract_failure(title: str) -> None:
     st.error(f"{title}\n\n해결 방법: {hint}")
     if reasons:
         with st.expander("실패 원인 자세히 보기", expanded=True):
-            st.code("\n".join(f"{u}\n  → {r}" for u, r in list(reasons.items())[:20]))
+            st.code("\n".join(f"{u}\n  → {r}" for u, r in list(reasons.items())[:20]), wrap_lines=True)
 
 
 # -----------------------------
