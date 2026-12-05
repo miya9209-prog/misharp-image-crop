@@ -699,17 +699,12 @@ def fetch_detail_images_from_product_url(product_url: str, diag: Optional[Dict[s
     candidates = pick_body_image_urls_from_html(product_url, html)
     if not candidates:
         if diag is not None:
-            diag["reason"] = (
-                f"페이지는 열렸지만 이미지 주소를 찾지 못함 (HTML {len(html):,}자, 제목: '{_page_title(html)}')"
-            )
-            # 진단용: 받은 페이지 앞부분 + 같은 서버의 이미지 접근 가능 여부
-            diag["html_head"] = re.sub(r"\s+", " ", html)[:3000]
-            try:
-                probe_url = absolutize(product_url, "/web/miyawa/misharp_intro.jpg")
-                pr = HTTP.get(probe_url, timeout=HTTP_TIMEOUT)
-                diag["image_probe"] = f"{probe_url} → HTTP {pr.status_code}, {pr.headers.get('Content-Type', '')}, {len(pr.content):,}바이트"
-            except Exception as e:
-                diag["image_probe"] = f"이미지 접근 테스트 실패: {type(e).__name__}: {e}"
+            if "cc-challenge" in html or "turnstile" in html or "잠시 접속이 제한" in html:
+                diag["reason"] = "카페24 보안(로봇 확인 화면)이 이 서버의 상품페이지 접속을 막음"
+            else:
+                diag["reason"] = (
+                    f"페이지는 열렸지만 이미지 주소를 찾지 못함 (HTML {len(html):,}자, 제목: '{_page_title(html)}')"
+                )
         return []
 
     # 병렬 다운로드 (순서 유지) — 해외 서버에서 순차 다운로드 시 오래 걸리는 문제 완화
@@ -812,10 +807,6 @@ def build_items_from_product_urls_incremental(
             if not source_images:
                 failed_urls.append(u)
                 failed_reasons[u] = diag.get("reason", "상세이미지 없음")
-                if diag.get("image_probe"):
-                    failed_reasons[u] += f"\n  → 이미지 서버 테스트: {diag['image_probe']}"
-                if diag.get("html_head"):
-                    failed_reasons[u] += f"\n  → 받은 페이지 앞부분: {diag['html_head']}"
                 logger.warning("이미지 추출 실패 %s — %s", u, failed_reasons[u])
                 continue
 
@@ -863,7 +854,14 @@ def show_extract_failure(title: str) -> None:
     """추출 실패 시 원인 + 해결 방법을 한국어로 표시."""
     reasons: Dict[str, str] = st.session_state.get("last_failed_reasons", {}) or {}
     joined = " ".join(reasons.values())
-    if "HTTP 403" in joined or "HTTP 401" in joined:
+    if "카페24 보안" in joined:
+        hint = (
+            "카페24가 스트림릿 서버(해외)를 로봇으로 보고 상품페이지를 막았어요. "
+            "이 경우 URL 방식은 스트림릿에서 동작하지 않습니다. "
+            "① 내 PC에서 앱을 실행하면 URL 방식 그대로 쓸 수 있어요. "
+            "② 또는 '상세페이지 JPG 업로드' 방식을 이용해 주세요."
+        )
+    elif "HTTP 403" in joined or "HTTP 401" in joined:
         hint = "쇼핑몰 서버가 앱 서버의 접속을 막고 있어요(해외 IP/보안 차단). 카페24 관리자 → 보안 설정에서 해외 접속 차단을 확인하거나, '상세페이지 JPG 업로드' 방식을 이용해 주세요."
     elif "Timeout" in joined or "ConnectionError" in joined or "HTML 요청 실패" in joined:
         hint = "쇼핑몰 서버 응답이 없거나 너무 느렸어요. 잠시 후 다시 시도하고, 계속되면 '상세페이지 JPG 업로드' 방식을 이용해 주세요."
