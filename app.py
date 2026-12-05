@@ -2,17 +2,22 @@
 # -*- coding: utf-8 -*-
 
 import io
+import logging
 import re
 import traceback
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import List, Tuple, Optional, Set
+from typing import Dict, List, Tuple, Optional, Set
+from urllib.parse import urlsplit, urlunsplit
 
 import numpy as np
 import requests
 import streamlit as st
 from bs4 import BeautifulSoup
 from PIL import Image, ImageFile
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 # ✅ OpenCV (사각 상품컷 오브젝트 감지용)
 import cv2
@@ -46,6 +51,37 @@ WHITE_THR = 245  # 흰색 판정 임계값
 EDGE_WHITE_STRIP_MIN_PX = 5  # ✅ 5px 이상 흰줄은 여백으로 처리
 MAX_DOWNLOAD_IMAGES = 40
 MAX_IMAGE_BYTES = 25 * 1024 * 1024
+HTTP_TIMEOUT = (10, 40)  # (연결, 응답) 초 — 해외 서버(스트림릿 클라우드)에서 느릴 때 대비
+DOWNLOAD_WORKERS = 6
+
+# 스트림릿 클라우드 'Manage app → Logs'에서 실패 원인을 볼 수 있도록 stdout 로그
+logger = logging.getLogger("misharp_crop")
+if not logger.handlers:
+    _h = logging.StreamHandler()
+    _h.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+    logger.addHandler(_h)
+    logger.setLevel(logging.INFO)
+
+
+def _make_http_session() -> requests.Session:
+    s = requests.Session()
+    retry = Retry(
+        total=3,
+        connect=3,
+        read=2,
+        backoff_factor=1.0,
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=("GET",),
+        raise_on_status=False,
+    )
+    adapter = HTTPAdapter(max_retries=retry, pool_connections=10, pool_maxsize=DOWNLOAD_WORKERS * 2)
+    s.mount("https://", adapter)
+    s.mount("http://", adapter)
+    s.headers.update(REQUEST_HEADERS)
+    return s
+
+
+HTTP = _make_http_session()
 
 
 # -----------------------------
@@ -533,13 +569,35 @@ def fetch_detail_images_from_multiple_product_urls(product_urls: List[str]) -> T
         except Exception:
             failed_urls.append(u)
     return all_images, failed_urls
-def fetch_html(url: str, timeout: int = 15) -> str:
-    try:
-        r = requests.get(url, headers=REQUEST_HEADERS, timeout=timeout)
-        r.raise_for_status()
-        return r.text
-    except requests.RequestException as e:
-        raise RuntimeError(f"HTML 요청 실패: {e}") from e
+def _alternate_host_urls(url: str) -> List[str]:
+    """misharp.co.kr <-> www.misharp.co.kr 처럼 같은 쇼핑몰의 다른 주소로도 재시도."""
+    parts = urlsplit(url)
+    host = parts.netloc
+    alt_hosts = []
+    if host.startswith("www."):
+        alt_hosts.append(host[4:])
+    elif host.startswith("m."):
+        alt_hosts += [host[2:], "www." + host[2:]]
+    else:
+        alt_hosts.append("www." + host)
+    return [urlunsplit((parts.scheme or "https", h, parts.path, parts.query, parts.fragment)) for h in alt_hosts]
+
+
+def fetch_html(url: str, timeout=HTTP_TIMEOUT) -> str:
+    errors: List[str] = []
+    for target in [url] + _alternate_host_urls(url):
+        try:
+            r = HTTP.get(target, timeout=timeout)
+            if r.status_code >= 400:
+                errors.append(f"{target} → HTTP {r.status_code}")
+                continue
+            # 카페24 페이지 인코딩 오판 방지
+            if not r.encoding or r.encoding.lower() == "iso-8859-1":
+                r.encoding = r.apparent_encoding or "utf-8"
+            return r.text
+        except requests.RequestException as e:
+            errors.append(f"{target} → {type(e).__name__}: {e}")
+    raise RuntimeError("HTML 요청 실패: " + " | ".join(errors))
 
 
 
@@ -608,28 +666,54 @@ def pick_body_image_urls_from_html(product_url: str, html: str) -> List[str]:
 
 
 
-def download_image(url: str, timeout: int = 20) -> Optional[Image.Image]:
-    try:
-        r = requests.get(url, headers=REQUEST_HEADERS, timeout=timeout)
-        r.raise_for_status()
-        if len(r.content) > MAX_IMAGE_BYTES:
-            return None
-        img = Image.open(io.BytesIO(r.content))
-        return img.convert("RGB")
-    except Exception:
-        return None
+def download_image_with_reason(url: str, referer: str = "", timeout=HTTP_TIMEOUT) -> Tuple[Optional[Image.Image], str]:
+    headers = {"Referer": referer} if referer else None
+    last = "알 수 없는 오류"
+    for target in [url] + _alternate_host_urls(url):
+        try:
+            r = HTTP.get(target, headers=headers, timeout=timeout)
+            if r.status_code >= 400:
+                last = f"HTTP {r.status_code}"
+                continue
+            if len(r.content) > MAX_IMAGE_BYTES:
+                return None, "용량 초과"
+            img = Image.open(io.BytesIO(r.content))
+            return img.convert("RGB"), ""
+        except Exception as e:
+            last = f"{type(e).__name__}: {e}"
+    return None, last
 
 
+def download_image(url: str, timeout=HTTP_TIMEOUT) -> Optional[Image.Image]:
+    return download_image_with_reason(url, timeout=timeout)[0]
 
-def fetch_detail_images_from_product_url(product_url: str) -> List[Image.Image]:
+
+def _page_title(html: str) -> str:
+    m = re.search(r"<title[^>]*>(.*?)</title>", html or "", re.I | re.S)
+    return re.sub(r"\s+", " ", m.group(1)).strip()[:80] if m else ""
+
+
+def fetch_detail_images_from_product_url(product_url: str, diag: Optional[Dict[str, str]] = None) -> List[Image.Image]:
+    """diag 딕셔너리를 넘기면 실패 원인(reason)을 기록합니다."""
     html = fetch_html(product_url)
     candidates = pick_body_image_urls_from_html(product_url, html)
+    if not candidates:
+        if diag is not None:
+            diag["reason"] = (
+                f"페이지는 열렸지만 이미지 주소를 찾지 못함 (HTML {len(html):,}자, 제목: '{_page_title(html)}')"
+            )
+        return []
 
-    downloaded: List[Image.Image] = []
-    for u in candidates:
-        im = download_image(u)
-        if im is not None:
-            downloaded.append(im)
+    # 병렬 다운로드 (순서 유지) — 해외 서버에서 순차 다운로드 시 오래 걸리는 문제 완화
+    with ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as ex:
+        results = list(ex.map(lambda u: download_image_with_reason(u, referer=product_url), candidates))
+
+    downloaded: List[Image.Image] = [im for im, _ in results if im is not None]
+    if not downloaded:
+        if diag is not None:
+            errs = [f"{u.rsplit('/', 1)[-1]}: {why}" for u, (_, why) in zip(candidates, results)][:3]
+            diag["reason"] = f"이미지 {len(candidates)}개 다운로드 모두 실패 ({' / '.join(errs)})"
+        return []
 
     long_imgs = []
     for im in downloaded:
@@ -645,6 +729,9 @@ def fetch_detail_images_from_product_url(product_url: str) -> List[Image.Image]:
                 big_imgs.append(im)
         long_imgs = big_imgs[:30]
 
+    if not long_imgs and diag is not None:
+        sizes = ", ".join(f"{im.size[0]}x{im.size[1]}" for im in downloaded[:5])
+        diag["reason"] = f"이미지 {len(downloaded)}개를 받았지만 상세이미지 크기 조건에 맞는 것이 없음 ({sizes})"
     return long_imgs
 
 
@@ -701,6 +788,7 @@ def build_items_from_product_urls_incremental(
     """상품 URL들을 한 번에 원본 이미지로 쌓지 않고, 1개씩 처리해서 메모리 사용량을 줄입니다."""
     all_items: List[CutItem] = []
     failed_urls: List[str] = []
+    failed_reasons: Dict[str, str] = {}
     global_idx = 1
     total = max(1, len(product_urls))
 
@@ -711,14 +799,22 @@ def build_items_from_product_urls_incremental(
             progress_text.text(f"상품 처리 중... {i}/{total}")
 
         try:
-            source_images = fetch_detail_images_from_product_url(u)
+            diag: Dict[str, str] = {}
+            source_images = fetch_detail_images_from_product_url(u, diag=diag)
             if not source_images:
                 failed_urls.append(u)
+                failed_reasons[u] = diag.get("reason", "상세이미지 없음")
+                logger.warning("이미지 추출 실패 %s — %s", u, failed_reasons[u])
                 continue
 
             for img in source_images:
                 w, h = img.size
-                extracted = segment_long_detail_image(img) if (h > w * 2 and h > 2000) else split_into_photo_objects(img)
+                try:
+                    extracted = segment_long_detail_image(img) if (h > w * 2 and h > 2000) else split_into_photo_objects(img)
+                except Exception:
+                    # 한 장 분석 실패로 상품 전체가 실패하지 않도록 원본을 그대로 후보로 사용
+                    logger.exception("이미지 분할 실패 (원본 사용) %s", u)
+                    extracted = [img]
 
                 for cut in extracted:
                     cut = trim_white_margin_tight(cut, thr=WHITE_THR)
@@ -734,15 +830,39 @@ def build_items_from_product_urls_incremental(
 
                     all_items.append(CutItem(idx=global_idx, pil=cut, excluded_auto=ex, reason=reason))
                     global_idx += 1
-        except Exception:
+        except Exception as e:
             failed_urls.append(u)
+            failed_reasons[u] = f"{type(e).__name__}: {e}"
+            logger.exception("상품 처리 중 오류 %s", u)
 
     if progress_bar is not None:
         progress_bar.progress(1.0)
     if progress_text is not None:
         progress_text.text(f"상품 처리 완료: {len(product_urls)}개 URL 확인")
 
+    try:
+        st.session_state["last_failed_reasons"] = failed_reasons
+    except Exception:
+        pass
     return all_items, failed_urls
+
+
+def show_extract_failure(title: str) -> None:
+    """추출 실패 시 원인 + 해결 방법을 한국어로 표시."""
+    reasons: Dict[str, str] = st.session_state.get("last_failed_reasons", {}) or {}
+    joined = " ".join(reasons.values())
+    if "HTTP 403" in joined or "HTTP 401" in joined:
+        hint = "쇼핑몰 서버가 앱 서버의 접속을 막고 있어요(해외 IP/보안 차단). 카페24 관리자 → 보안 설정에서 해외 접속 차단을 확인하거나, '상세페이지 JPG 업로드' 방식을 이용해 주세요."
+    elif "Timeout" in joined or "ConnectionError" in joined or "HTML 요청 실패" in joined:
+        hint = "쇼핑몰 서버 응답이 없거나 너무 느렸어요. 잠시 후 다시 시도하고, 계속되면 '상세페이지 JPG 업로드' 방식을 이용해 주세요."
+    elif "이미지 주소를 찾지 못함" in joined:
+        hint = "상품 페이지 구조가 바뀌었거나 차단/점검 페이지가 열렸을 수 있어요. URL이 맞는지 브라우저에서 확인해 주세요."
+    else:
+        hint = "URL이 실제 상품 상세페이지인지 확인 후 다시 시도해 주세요. 계속되면 '상세페이지 JPG 업로드' 방식을 이용해 주세요."
+    st.error(f"{title}\n\n해결 방법: {hint}")
+    if reasons:
+        with st.expander("실패 원인 자세히 보기", expanded=True):
+            st.code("\n".join(f"{u}\n  → {r}" for u, r in list(reasons.items())[:20]))
 
 
 # -----------------------------
@@ -877,7 +997,7 @@ if run:
                 progress_text.empty()
 
                 if not items:
-                    st.error("입력한 상품 URL들에서 본문 상세이미지를 찾지 못했어요. (접근 제한/본문 이미지가 다른 방식일 수 있음)")
+                    show_extract_failure("입력한 상품 URL들에서 본문 상세이미지를 찾지 못했어요.")
                     st.stop()
 
                 st.session_state["last_failed_urls"] = failed_urls
@@ -913,7 +1033,7 @@ if run:
                 progress_text.empty()
 
                 if not items:
-                    st.error("카테고리 상품들에서 본문 상세이미지를 찾지 못했어요. (접근 제한/본문 이미지가 다른 방식일 수 있음)")
+                    show_extract_failure("카테고리 상품들에서 본문 상세이미지를 찾지 못했어요.")
                     st.stop()
 
                 st.session_state["last_failed_urls"] = failed_urls
@@ -960,7 +1080,8 @@ if run:
             failed_urls = st.session_state.get("last_failed_urls", [])
             st.info(f"처리 대상 상품 URL: {url_count}개 / 이미지 추출 실패 URL: {len(failed_urls)}개")
             if failed_urls and debug_mode:
-                st.code("\n".join(failed_urls))
+                reasons = st.session_state.get("last_failed_reasons", {}) or {}
+                st.code("\n".join(f"{u}\n  → {reasons.get(u, '')}" for u in failed_urls))
 
     except Exception as e:
         st.error(f"실행 중 오류가 발생했습니다: {e}")
