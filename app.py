@@ -1,8 +1,10 @@
 # app.py
 # -*- coding: utf-8 -*-
 
+import base64
 import io
 import logging
+import os
 import re
 import traceback
 import zipfile
@@ -82,6 +84,93 @@ def _make_http_session() -> requests.Session:
 
 
 HTTP = _make_http_session()
+
+
+# -----------------------------
+# 카페24 Front API (공식 통로)
+# 스트림릿(해외 서버)은 카페24 '로봇 확인' 화면에 막히므로, 키가 설정되어 있으면 API로 상세 HTML을 받아옵니다.
+# 키는 스트림릿 Settings → Secrets 에만 넣습니다 (코드/깃허브에 절대 넣지 않음).
+#   CAFE24_MALL_ID = "miyawa"
+#   CAFE24_CLIENT_ID = "..."
+#   CAFE24_FRONT_API_KEY = "..."
+# 문서: https://apidocs.cafe24.com/docs/front/get-products-by-product-no
+# -----------------------------
+CAFE24_API_VERSION = "2026-09-01"
+
+
+def _get_secret(name: str, default: str = "") -> str:
+    val = None
+    try:
+        val = st.secrets.get(name)
+    except Exception:
+        val = None
+    return str(val or os.environ.get(name) or default).strip()
+
+
+def cafe24_api_config() -> Optional[Tuple[str, str, str]]:
+    client_id = _get_secret("CAFE24_CLIENT_ID")
+    front_key = _get_secret("CAFE24_FRONT_API_KEY")
+    mall_id = _get_secret("CAFE24_MALL_ID", "miyawa")
+    if client_id and front_key and mall_id:
+        return mall_id, client_id, front_key
+    return None
+
+
+def cafe24_api_get(path: str, params: Optional[dict] = None) -> dict:
+    cfg = cafe24_api_config()
+    if not cfg:
+        raise RuntimeError("카페24 API 키가 설정되지 않음")
+    mall_id, client_id, front_key = cfg
+    token = base64.b64encode(f"{client_id}:{front_key}".encode("utf-8")).decode("ascii")
+    r = HTTP.get(
+        f"https://{mall_id}.cafe24api.com/api/v2{path}",
+        params=params,
+        headers={
+            "Authorization": f"Basic {token}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "X-Cafe24-Api-Version": CAFE24_API_VERSION,
+        },
+        timeout=HTTP_TIMEOUT,
+    )
+    if r.status_code >= 400:
+        msg = ""
+        try:
+            err = r.json().get("error", {})
+            msg = err.get("message", "") if isinstance(err, dict) else str(err)
+        except Exception:
+            pass
+        raise RuntimeError(f"카페24 API 오류 HTTP {r.status_code} {msg}".strip())
+    return r.json()
+
+
+def cafe24_fetch_description_html(product_no: str) -> str:
+    data = cafe24_api_get(f"/products/{product_no}")
+    product = data.get("product") or {}
+    desc = product.get("description") or product.get("mobile_description") or ""
+    if not desc.strip():
+        return ""
+    # 상품 상세 영역(#prdDetail)과 같은 구조로 감싸서 기존 이미지 선별 로직을 그대로 사용
+    return f'<div id="prdDetail">{desc}</div>'
+
+
+def cafe24_fetch_category_product_nos(category_no: str, display_group: int = 1, max_items: int = 2000) -> List[str]:
+    nos: List[str] = []
+    offset = 0
+    while offset <= 8000 and len(nos) < max_items:
+        data = cafe24_api_get(
+            f"/categories/{category_no}/products",
+            params={"display_group": display_group, "limit": 100, "offset": offset},
+        )
+        products = data.get("products") or []
+        for p in products:
+            no = str(p.get("product_no") or "").strip()
+            if no and no not in nos:
+                nos.append(no)
+        if len(products) < 100:
+            break
+        offset += 100
+    return nos
 
 
 # -----------------------------
@@ -523,6 +612,23 @@ def extract_category_pagination_urls(base_url: str, html: str) -> List[str]:
 
 def fetch_product_urls_from_category_url(category_url: str, max_pages: int = 30) -> List[str]:
     category_url = normalize_url(category_url)
+
+    # 카페24 API가 설정되어 있으면 공식 API로 상품 목록 조회 (로봇 확인 화면 영향 없음)
+    m_cate = re.search(r"cate_no=(\d+)", category_url)
+    if cafe24_api_config() and m_cate:
+        m_grp = re.search(r"display_group=([123])", category_url)
+        group = int(m_grp.group(1)) if m_grp else 1
+        parts = urlsplit(category_url)
+        try:
+            nos = cafe24_fetch_category_product_nos(m_cate.group(1), display_group=group)
+            if nos:
+                return [
+                    f"{parts.scheme}://{parts.netloc}/product/detail.html?product_no={no}&cate_no={m_cate.group(1)}&display_group={group}"
+                    for no in nos
+                ]
+        except Exception:
+            logger.exception("카페24 API 카테고리 조회 실패 — 페이지 방식으로 재시도 %s", category_url)
+
     first_html = fetch_html(category_url)
 
     page_urls = [category_url]
@@ -695,12 +801,30 @@ def _page_title(html: str) -> str:
 
 def fetch_detail_images_from_product_url(product_url: str, diag: Optional[Dict[str, str]] = None) -> List[Image.Image]:
     """diag 딕셔너리를 넘기면 실패 원인(reason)을 기록합니다."""
-    html = fetch_html(product_url)
+    html = ""
+    api_err = ""
+    m_no = re.search(r"product_no=(\d+)", product_url) or re.search(r"/product/[^/]+/(\d+)", product_url)
+    if cafe24_api_config() and m_no:
+        try:
+            html = cafe24_fetch_description_html(m_no.group(1))
+            if not html:
+                api_err = "카페24 API: 상세설명(description)이 비어 있음"
+        except Exception as e:
+            api_err = str(e)
+            logger.warning("카페24 API 상세 조회 실패 %s — %s", product_url, api_err)
+
+    if not html:
+        try:
+            html = fetch_html(product_url)
+        except Exception as e:
+            raise RuntimeError(f"{api_err} / {e}" if api_err else str(e)) from e
+
     candidates = pick_body_image_urls_from_html(product_url, html)
     if not candidates:
         if diag is not None:
             if "cc-challenge" in html or "turnstile" in html or "잠시 접속이 제한" in html:
                 diag["reason"] = "카페24 보안(로봇 확인 화면)이 이 서버의 상품페이지 접속을 막음"
+                diag["reason"] += f" / {api_err}" if api_err else " / 카페24 API 키 미설정"
             else:
                 diag["reason"] = (
                     f"페이지는 열렸지만 이미지 주소를 찾지 못함 (HTML {len(html):,}자, 제목: '{_page_title(html)}')"
@@ -854,7 +978,18 @@ def show_extract_failure(title: str) -> None:
     """추출 실패 시 원인 + 해결 방법을 한국어로 표시."""
     reasons: Dict[str, str] = st.session_state.get("last_failed_reasons", {}) or {}
     joined = " ".join(reasons.values())
-    if "카페24 보안" in joined:
+    if "카페24 API 오류 HTTP 401" in joined:
+        hint = "카페24 API 키가 맞지 않아요. 스트림릿 Settings → Secrets 의 CAFE24_CLIENT_ID / CAFE24_FRONT_API_KEY 값을 카페24 개발자센터의 값과 똑같이 다시 넣어 주세요."
+    elif "카페24 API 오류 HTTP 403" in joined:
+        hint = "카페24 앱에 '상품 읽기' 권한이 없어요. 카페24 개발자센터 → 내 앱 → 권한(Scope)에서 상품(Product) 읽기 권한을 켜 주세요."
+    elif "카페24 API 오류" in joined:
+        hint = "카페24 API 호출이 실패했어요. 잠시 후 다시 시도하고, 계속되면 아래 원인을 캡처해 알려주세요."
+    elif "카페24 보안" in joined and "API 키 미설정" in joined:
+        hint = (
+            "카페24가 스트림릿 서버(해외)를 로봇으로 보고 상품페이지를 막았어요. "
+            "스트림릿 Settings → Secrets 에 카페24 API 키를 넣으면 공식 통로로 가져와서 해결돼요."
+        )
+    elif "카페24 보안" in joined:
         hint = (
             "카페24가 스트림릿 서버(해외)를 로봇으로 보고 상품페이지를 막았어요. "
             "이 경우 URL 방식은 스트림릿에서 동작하지 않습니다. "
@@ -972,6 +1107,11 @@ with colB:
     )
 
 st.markdown('<div class="hr"></div>', unsafe_allow_html=True)
+
+if cafe24_api_config():
+    st.caption("🔗 카페24 API 연결됨 — 상품 URL·카테고리 URL을 카페24 공식 통로로 가져옵니다.")
+else:
+    st.caption("⚠️ 카페24 API 미설정 — 스트림릿(해외 서버)에서는 상품 URL이 카페24 보안에 막힐 수 있어요.")
 
 run = st.button("✅ 본문 상품컷 추출하기", type="primary", use_container_width=True)
 
